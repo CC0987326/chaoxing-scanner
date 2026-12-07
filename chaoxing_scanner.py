@@ -3378,6 +3378,82 @@ JS_FIND_LIST_IFRAME = r"""
 """
 
 
+def _session_still_alive_on_list(page) -> bool:
+    """课程列表页有没有被踢到登录页。
+
+    v6.36 真机（2026-11-22）：i.chaoxing.com 的会话活着（check_login 判
+    「已登录」），但 mooc2-ans 的 interaction 请求把用户踢回 passport2——
+    「半死会话」。check_login 只看个人空间首页，看不见这半边已经掉了，
+    于是 collect_courses 读到 0 门课，报「页面结构变了或账号无课程」。
+    这里是修复的第一步：如实认出「被踢了」。
+    """
+    try:
+        u = page.url or ''
+    except Exception:
+        return True          # 连 url 都读不到：别贸然触发重登
+    if 'passport' in u or 'login' in u:
+        return False
+    return True
+
+
+def _relogin_with_saved_pwd(cfg, ctx, page) -> bool:
+    """用 DPAPI 里保存的密码在当前上下文里静默重登一次。
+
+    账号取 load_identity()（密码登录时记录过），密码取 load_login_pwd()
+    （「记住密码」勾选时存过）。任何一环缺了、或提交后仍在登录页，
+    都返回 False——上层照旧走「0 门课」的诚实报错，绝不假装成功。
+    登录成功会 save_state()，下次查询不会再撞这堵墙。
+    """
+    phone = (load_identity().get('phone') or '').strip()
+    pwd = load_login_pwd()
+    if not phone or not pwd:
+        log('课程列表页要求重新登录，但本机没存「账号+密码」（勾过记住密码才有），'
+            '请重新登录一次。', 'warn')
+        return False
+    try:
+        page.goto(LOGIN_URL, wait_until='domcontentloaded', timeout=20000)
+        _poll(page, JS_HAS_PHONE, lambda v: bool(v), 2500)
+        page.click('#phone', timeout=8000)
+        page.fill('#phone', phone)
+        page.click('#pwd', timeout=8000)
+        page.fill('#pwd', pwd)
+        page.wait_for_timeout(400)
+        try:
+            page.evaluate("() => { const e=document.querySelector('#retainlogin');"
+                          " if(e && !e.checked) e.click(); }")
+        except Exception:
+            pass
+        try:
+            page.click('#loginBtn', timeout=8000)
+        except Exception:
+            page.evaluate("() => { const b=document.querySelector('#loginBtn');"
+                          " if(b) b.click(); }")
+    except Exception as e:
+        log('静默重登失败（表单填不了）：%s' % str(e)[:100], 'warn')
+        return False
+    # 等跳走 / 建立会话，最多 20 秒；弹验证码就不硬闯——交给上层如实报
+    for _ in range(20):
+        try:
+            page.wait_for_timeout(1000)
+        except Exception:
+            return False
+        try:
+            if 'passport' not in (page.url or ''):
+                break
+        except Exception:
+            return False
+    else:
+        log('静默重登没跳走（可能弹了验证码），请在预览里手动登录一次。', 'warn')
+        return False
+    time.sleep(2)
+    if check_login(page, navigate=True):
+        save_state(ctx)
+        log('检测到登录态半失效（课程列表被踢回登录页），已用保存的密码'
+            '自动重登 ✓（%s）' % mask_phone(phone), 'warn')
+        return True
+    return False
+
+
 def collect_courses(page, cfg) -> list:
     """定位到课程列表页，逐屏滚动触发懒加载，再提取全部课程"""
     banner('读取课程列表')
@@ -3391,6 +3467,17 @@ def collect_courses(page, cfg) -> list:
         log('打开课程列表页失败：%s' % e, 'warn')
     # 等课程卡片渲染出来（上限仍是 4.5 秒）
     _poll(page, JS_COUNT_COURSE_LINK, lambda v: bool(v), 4500)
+
+    # v6.36：半死会话自愈——首页活着、列表页被踢时，用保存的密码静默重登
+    # 一次再重读；重登不了（没存密码 / 弹验证码）就照旧走「0 门课」的报错。
+    if not _session_still_alive_on_list(page):
+        ctx = getattr(page, 'context', None)
+        if ctx is not None and _relogin_with_saved_pwd(cfg, ctx, page):
+            try:
+                page.goto(target, wait_until='domcontentloaded')
+            except Exception as e:
+                log('打开课程列表页失败：%s' % e, 'warn')
+            _poll(page, JS_COUNT_COURSE_LINK, lambda v: bool(v), 4500)
 
     courses = page.evaluate(JS_COURSES) or []
     if not courses:
