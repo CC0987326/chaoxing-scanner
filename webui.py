@@ -3225,6 +3225,7 @@ function bannerBox(kind, html){
 
 function renderResult(r){
   if (!r) return;
+  lastResult = r;   // v6.37：applyAresToHw 重画主清单要用
   // 任务以异常收尾时结果里只有 error：把「查询中…」的占位换掉，
   // 别让用户停在无限转圈的假象里（失败详情在「运行日志」页签）
   if (r.error){
@@ -3312,12 +3313,20 @@ function renderResult(r){
        + '<th>剩余时间</th><th class="col-act"></th></tr></thead><tbody>';
     for (let i = 0; i < ac.length; i++){
       const it = ac[i], uu = safeUrl(it.url);
+      // v6.37：刷题暂存 / 交卷后 applyAresToHw 会就地改 it.state（已完成 /
+      // 待确认），有 state 才显示——平时（进行中）不占一列，保持原样。
+      const stHtml = (it.state && it.state !== '进行中')
+        ? '<span class="st ' + (it.state === '已完成' ? 'ok' : 'warn')
+          + '">' + esc(it.state) + '</span>'
+        : '';
       h += '<tr><td>' + esc(it.course) + rfBtn(it) + '</td>'
          + '<td><span class="st warn">' + esc(it.kind || '活动') + '</span></td>'
-         + '<td>' + esc(it.name || '（无标题）') + '</td>'
+         + '<td>' + esc(it.name || '（无标题）') + (stHtml ? ' ' + stHtml : '')
+         + '</td>'
          + '<td class="num sub">' + esc(it.time || '—') + '</td>'
          + '<td class="col-act">'
-         + (uu ? '<a href="' + uu + '" class="go-work" rel="noopener">去完成</a>' : '')
+         + (uu ? '<a href="' + uu + '" class="go-work" rel="noopener">'
+           + (stHtml ? '待确认' : '去完成') + '</a>' : '')
          + (actAnswerable(it)
             ? (uu ? ' ' : '')
               + '<button class="mini" onclick="brushMenu(event,\'act\',' + i + ')"'
@@ -3339,8 +3348,12 @@ function renderResult(r){
        + '<th>剩余</th><th class="col-act"></th></tr></thead><tbody>';
     for (let i = 0; i < hw.length; i++){
       const it = hw[i], u = safeUrl(it.url);
+      // v6.37：状态颜色跟着字面走——「已完成」给绿、「待确认」给黄，
+      // 其余（未交等）保持红。就地改名后颜色不再说谎。
+      const stCls = it.state === '已完成' ? 'ok'
+                  : (it.state === '待确认' ? 'warn' : 'err');
       h += '<tr><td>' + esc(it.course) + rfBtn(it) + '</td><td>' + esc(it.title)
-         + '</td><td><span class="st err">' + esc(it.state) + '</span></td>'
+         + '</td><td><span class="st ' + stCls + '">' + esc(it.state) + '</span></td>'
          + '<td class="num sub">' + esc(it.left || '—') + '</td>'
          + '<td class="col-act">'
          + (u ? '<a href="' + u + '" class="go-work" rel="noopener">去完成</a>' : '')
@@ -3605,6 +3618,9 @@ async function poll(){
     // 让用户直接看到「哪些可交卷」。
     if (j.ares && !j.running && j.ares_v !== av){
       av = j.ares_v;
+      // v6.37：先按交卷结果就地更新主清单——已交卷 / 已暂存（待确认）的
+      // 作业行状态改成「已完成 / 待确认」，不用再点 ↻ 重查那一门。
+      applyAresToHw(j.ares);
       renderAnswerResult(j.ares);
       setText($('bartip'), '交卷结果已生成');
       showRes('task');
@@ -4161,7 +4177,7 @@ function startAnswer(ev, draft){
 const AST = {
   done:       ['已交卷', 'ok'],
   already:    ['已交卷（此前已交）', 'ok'],
-  ok:         ['已暂存 · 待审查后交', 'ok'],
+  ok:         ['待确认', 'ok'],   // 已暂存 · 待审查后交（v6.37 改名）
   fail:       ['交卷失败', 'err'],
   unverified: ['已发出 · 待平台确认', 'warn'],
   still:      ['仍未确认', 'warn'],
@@ -4169,7 +4185,7 @@ const AST = {
   unsupported:['需人工 · 题型不支持', 'warn'],
   unsolved:   ['需人工 · 模型没把握', 'warn'],
   norender:   ['需人工 · 打开没渲染出题目', 'warn'],
-  partial:    ['已暂存 · 待补完再交', 'warn'],
+  partial:    ['待确认 · 待补完再交', 'warn'],   // v6.37 改名（原「已暂存」）
   skip:       ['已跳过', 'mut'],
   // v6.26：查成绩面板里「待完成 / 平台标已完成、实际没做」的行。
   // 这两类以前只显示「无成绩」，用户看不出它们是可做的。
@@ -4229,6 +4245,37 @@ function makeupAnswer(ev, idx){
     }).catch(() => toast('连不上本地程序，请确认程序还在运行', 'err'));
 }
 
+// v6.37：交卷结果出来后**就地**更新主清单里对应作业行的状态，不再让用户
+// 点 ↻ 重查整门课才能看到「已完成」。匹配键用 url（作业的直达链接是唯一
+// 的），课堂活动行（ares 里 url 可能同款）也按 url 对得上 undone_act。
+// 活动行存在 lastAct，单独一份数组；作业表在 renderResult 里由 undone_hw
+// 渲染——这里改数据源，再触发一次 renderResult（rv 不变，手动调一次）。
+let lastResult = null;      // 最近一次 renderResult 收到的报告（重画用）
+function applyAresToHw(a){
+  if (!a || !a.items || !lastResult) return;
+  const doneUrl = new Set(), okUrl = new Set();
+  for (const it of a.items){
+    const u = safeUrl(it.url);
+    if (!u) continue;
+    if (it.status === 'submitted' || it.status === 'already'
+        || it.status === 'unverified') doneUrl.add(u);
+    else if (it.status === 'ok' || it.status === 'partial') okUrl.add(u);
+  }
+  if (!doneUrl.size && !okUrl.size) return;
+  let changed = false;
+  for (const it of (lastResult.undone_hw || [])){
+    const u = safeUrl(it.url);
+    if (doneUrl.has(u)){ it.state = '已完成'; changed = true; }
+    else if (okUrl.has(u)){ it.state = '待确认'; changed = true; }
+  }
+  for (const it of (lastResult.undone_act || [])){
+    const u = safeUrl(it.url);
+    if (doneUrl.has(u)){ it.state = '已完成'; changed = true; }
+    else if (okUrl.has(u)){ it.state = '待确认'; changed = true; }
+  }
+  if (changed) renderResult(lastResult);
+}
+
 function renderAnswerResult(a){
   if (!a || !a.items) return;
   aitems = a.items;
@@ -4277,9 +4324,8 @@ function renderAnswerResult(a){
      + '<th class="col-act">操作</th></tr></thead><tbody>';
   aitems.forEach((it, ri) => {
     const st = AST[it.status] || [it.status, 'mut'];
-    // 用显式 kind 判，别拿 kid 里有没有冒号猜：课堂活动行的 kid 就是活动
-    // activeId（不含冒号），猜的话活动永远被判成作业 → 文案写成「打开作业」。
-    const isAct = isActItem(it);
+    // v6.37：暂存结果的入口按钮统一叫「待确认」（isAct 不再影响按钮文案，
+    // 但 kind 判据留给 makeupable 等处用）。
     let ans = '';
     if (hasAns && it.answers && Object.keys(it.answers).length){
       ans = Object.keys(it.answers).map(k =>
@@ -4292,7 +4338,10 @@ function renderAnswerResult(a){
        + '<td class="col-act">'
        + (safeUrl(it.url) ? '<a href="' + safeUrl(it.url)
                             + '" class="go-work" rel="noopener">'
-                            + (isAct ? '打开活动' : '打开作业') + '</a>' : '')
+                            // v6.37：暂存结果的入口按钮统一叫「待确认」——
+                            // 点它跳预览去人工核对 / 交卷（状态名与按钮一致，
+                            // 「打开作业」这个叫法看不出跟「暂存」有什么关系）。
+                            + '待确认</a>' : '')
        + (makeupable(it)
           ? ' <button class="mini" onclick="makeupAnswer(event,' + ri + ')"'
             + ' title="让大模型把这一份做掉并交卷（附件题会整份跳过）">'
@@ -4833,6 +4882,8 @@ document.querySelectorAll('.ic-in[data-for]').forEach(btn => {
 });
 // 「去完成」不再走系统默认浏览器（那边没有登录态），改请后端用
 // 工具自己的浏览器开——点开即已登录。失败时把原因告诉用户。
+// v6.37：桌面模式点完自动切到「预览」页签——窗口就嵌在那里，不切过去
+// 用户会以为没反应（作业窗口在屏外等待坞/已入坞，主界面看不到它）。
 document.addEventListener('click', function (ev) {
   const a = ev.target && ev.target.closest
     ? ev.target.closest('a.go-work') : null;
@@ -4842,7 +4893,13 @@ document.addEventListener('click', function (ev) {
     headers:{'Content-Type':'application/json'},
     body: JSON.stringify({url: a.getAttribute('href')})})
     .then(r => r.json().then(j => ({ok: r.ok, j})))
-    .then(({ok, j}) => { if (!ok) alert(j.error || '打开失败'); })
+    .then(({ok, j}) => {
+      if (!ok){ alert(j.error || '打开失败'); return; }
+      if (__DESKTOP__) {
+        // 稍等一拍再切：守夜线程要把窗口收进预览，切太早面板还没矩形
+        setTimeout(() => { switchTab('dock'); focusDockSoon(); }, 400);
+      }
+    })
     .catch(() => alert('打开失败：后台服务未响应'));
 });
 $('bopen').onclick  = () => fetch('/api/open-report', {method:'POST',
